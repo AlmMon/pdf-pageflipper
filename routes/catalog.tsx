@@ -12,7 +12,6 @@ export const handler = define.handlers({
     // Liste der verfügbaren PDFs
     // In Produktion sollte dies aus einer Datenbank oder Konfiguration kommen
     const pdfUrls: string[] = [
-      "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf",
       "https://mozilla.github.io/pdf.js/web/compressed.tracemonkey-pldi-09.pdf",
     ];
 

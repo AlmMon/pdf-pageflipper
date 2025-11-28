@@ -1,46 +1,102 @@
 import { IS_BROWSER } from "fresh/runtime";
 import { useEffect, useRef, useState } from "preact/hooks";
+import FlipbookSwiper from "./FlipbookSwiper.tsx";
 
 interface FlipbookProps {
   pdfUrl: string;
 }
 
-// TypeScript-Deklaration für PDF.js und Swiper
+// TypeScript-Deklaration für PDF.js und StPageFlip
+interface PageFlipInstance {
+  loadFromImages: (images: string[]) => void;
+  flipNext: (corner?: "top" | "bottom") => void;
+  flipPrev: (corner?: "top" | "bottom") => void;
+  flip: (page: number, corner?: "top" | "bottom") => void;
+  turnToPage: (page: number) => void;
+  turnToNextPage: () => void;
+  turnToPrevPage: () => void;
+  getCurrentPageIndex: () => number;
+  getPageCount: () => number;
+  getOrientation: () => "portrait" | "landscape";
+  update: () => void;
+  destroy: () => void;
+  on: (
+    event: "flip" | "changeOrientation" | "changeState" | "init" | "update",
+    callback: (e: { data: number | string; object: PageFlipInstance }) => void,
+  ) => void;
+}
+
+interface PageFlipConstructor {
+  new (
+    container: HTMLElement,
+    settings: {
+      width: number;
+      height: number;
+      minWidth?: number;
+      maxWidth?: number;
+      minHeight?: number;
+      maxHeight?: number;
+      size?: "fixed" | "stretch";
+      drawShadow?: boolean;
+      flippingTime?: number;
+      usePortrait?: boolean;
+      startZIndex?: number;
+      autoSize?: boolean;
+      maxShadowOpacity?: number;
+      showCover?: boolean;
+      mobileScrollSupport?: boolean;
+      swipeDistance?: number;
+      clickEventForward?: boolean;
+      useMouseEvents?: boolean;
+      showPageCorners?: boolean;
+      disableFlipByClick?: boolean;
+      startPage?: number;
+    },
+  ): PageFlipInstance;
+}
+
 declare global {
   interface Window {
     pdfjsLib?: {
-      getDocument: (src: string) => { promise: Promise<any> };
+      getDocument: (src: string) => { promise: Promise<unknown> };
       GlobalWorkerOptions: { workerSrc: string };
     };
-    Swiper?: any;
+    St?: {
+      PageFlip: PageFlipConstructor;
+    };
   }
 }
 
 /**
- * Flipbook-Komponente mit Swiper.js Cards-Effekt
- * Nutzt Swiper.js für einen realistischen 3D Cards/Page-Flip-Effekt
+ * Flipbook-Komponente mit StPageFlip
+ * Nutzt die StPageFlip-Bibliothek für einen realistischen Page-Flip-Effekt
+ * Basierend auf der Logik von StPageFlip (https://github.com/Nodlik/StPageFlip)
  */
 export default function Flipbook({ pdfUrl }: FlipbookProps) {
   const [pages, setPages] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [zoomLevel, setZoomLevel] = useState(1);
-  const swiperRef = useRef<any>(null);
-  const swiperContainerRef = useRef<HTMLDivElement>(null);
+  const [currentPage, setCurrentPage] = useState(0);
+  const [orientation, setOrientation] = useState<"portrait" | "landscape">(
+    "portrait",
+  );
+  const pageFlipRef = useRef<PageFlipInstance | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const fullscreenRef = useRef<HTMLDivElement>(null);
 
+  // Lade PDF-Seiten mit PDF.js
   useEffect(() => {
     if (!IS_BROWSER) return;
 
-    // Lade PDF-Seiten mit PDF.js client-seitig
     async function loadPDFPages() {
       try {
         setLoading(true);
         setError(null);
 
         // Lade PDF.js über CDN (falls noch nicht geladen)
-        if (!window.pdfjsLib) {
+        const win = globalThis as unknown as Window;
+        if (!win.pdfjsLib) {
           const script = document.createElement("script");
           script.src =
             "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
@@ -53,7 +109,7 @@ export default function Flipbook({ pdfUrl }: FlipbookProps) {
           });
         }
 
-        const pdfjsLib = window.pdfjsLib;
+        const pdfjsLib = win.pdfjsLib;
         if (!pdfjsLib) {
           throw new Error("PDF.js ist nicht verfügbar");
         }
@@ -63,7 +119,19 @@ export default function Flipbook({ pdfUrl }: FlipbookProps) {
         // Lade PDF über den sicheren Proxy-Endpoint
         const proxyUrl = `/api/pdf-proxy?url=${encodeURIComponent(pdfUrl)}`;
         const loadingTask = pdfjsLib.getDocument(proxyUrl);
-        const pdf = await loadingTask.promise;
+        const pdf = await loadingTask.promise as {
+          numPages: number;
+          getPage: (page: number) => Promise<{
+            getViewport: (options: { scale: number }) => {
+              height: number;
+              width: number;
+            };
+            render: (options: {
+              canvasContext: CanvasRenderingContext2D;
+              viewport: { height: number; width: number };
+            }) => { promise: Promise<void> };
+          }>;
+        };
 
         const numPages = pdf.numPages;
         const pagePromises: string[] = [];
@@ -104,99 +172,148 @@ export default function Flipbook({ pdfUrl }: FlipbookProps) {
     loadPDFPages();
   }, [pdfUrl]);
 
-  // Initialisiere Swiper nach dem Laden der Seiten
+  // Initialisiere StPageFlip nach dem Laden der Seiten
   useEffect(() => {
-    if (!IS_BROWSER || pages.length === 0 || !swiperContainerRef.current) {
+    if (!IS_BROWSER || pages.length === 0 || !containerRef.current) {
       return;
     }
 
-    async function initSwiper() {
+    async function initPageFlip() {
       try {
-        // Lade Swiper.js über CDN (falls noch nicht geladen)
-        if (!window.Swiper) {
+        // Lade StPageFlip über CDN (falls noch nicht geladen)
+        const win = globalThis as unknown as Window;
+        if (!win.St?.PageFlip) {
           // CSS
           const link = document.createElement("link");
           link.rel = "stylesheet";
           link.href =
-            "https://cdn.jsdelivr.net/npm/swiper@11/swiper-bundle.min.css";
+            "https://cdn.jsdelivr.net/npm/page-flip@2.0.7/dist/css/page-flip.css";
           document.head.appendChild(link);
 
           // JS
           const script = document.createElement("script");
           script.src =
-            "https://cdn.jsdelivr.net/npm/swiper@11/swiper-bundle.min.js";
+            "https://cdn.jsdelivr.net/npm/page-flip@2.0.7/dist/js/page-flip.browser.js";
           document.head.appendChild(script);
 
           await new Promise<void>((resolve, reject) => {
-            script.onload = () => resolve();
+            script.onload = () => {
+              // StPageFlip wird als window.St.PageFlip verfügbar sein
+              if (win.St?.PageFlip) {
+                resolve();
+              } else {
+                reject(new Error("StPageFlip konnte nicht geladen werden"));
+              }
+            };
             script.onerror = () =>
-              reject(new Error("Swiper.js konnte nicht geladen werden"));
+              reject(new Error("StPageFlip konnte nicht geladen werden"));
           });
         }
 
-        const Swiper = window.Swiper;
-        if (!Swiper) {
-          throw new Error("Swiper ist nicht verfügbar");
+        const PageFlip = win.St?.PageFlip;
+        if (!PageFlip || !containerRef.current) {
+          throw new Error(
+            "StPageFlip ist nicht verfügbar oder Container fehlt",
+          );
         }
+
+        // Berechne Größe basierend auf A4-Verhältnis (210:297 = 1:1.414)
+        const calculateSize = () => {
+          const maxWidth = Math.min(1200, globalThis.innerWidth * 0.9);
+          const maxHeight = globalThis.innerHeight * 0.7;
+          const width = Math.min(maxWidth, maxHeight / 1.414);
+          const height = width * 1.414;
+          return { width, height };
+        };
+
+        const { width, height } = calculateSize();
 
         // Zerstöre vorherige Instanz falls vorhanden
-        if (swiperRef.current) {
-          swiperRef.current.destroy();
+        if (pageFlipRef.current) {
+          pageFlipRef.current.destroy();
+          pageFlipRef.current = null;
         }
 
-        // Erstelle Swiper-Instanz mit Cards-Effekt (Karten-Stapel-Effekt)
-        swiperRef.current = new Swiper(swiperContainerRef.current, {
-          effect: "cards",
-          grabCursor: true,
-          cardsEffect: {
-            slideShadows: true,
-            rotate: true,
-            perSlideOffset: 4,
-            perSlideRotate: 1.5,
-            shadowOffset: 15,
-          },
-          zoom: {
-            maxRatio: 3,
-            minRatio: 0.5,
-            toggle: true,
-          },
-          pagination: {
-            el: ".swiper-pagination",
-            clickable: true,
-          },
-          navigation: {
-            nextEl: ".swiper-button-next",
-            prevEl: ".swiper-button-prev",
-          },
-          keyboard: {
-            enabled: true,
-          },
-          mousewheel: {
-            enabled: true,
-            sensitivity: 1,
-          },
-          speed: 600,
+        // Erstelle PageFlip-Instanz mit StPageFlip-Einstellungen
+        pageFlipRef.current = new PageFlip(containerRef.current, {
+          width: width,
+          height: height,
+          minWidth: 300,
+          maxWidth: 1200,
+          minHeight: 400,
+          maxHeight: 1700,
+          size: "stretch", // Stretch mode für responsive Größe
+          drawShadow: true,
+          flippingTime: 1000,
+          usePortrait: true,
+          startZIndex: 0,
+          autoSize: true,
+          maxShadowOpacity: 0.5,
+          showCover: true, // Erste und letzte Seite als Cover
+          mobileScrollSupport: true,
+          swipeDistance: 30,
+          clickEventForward: true,
+          useMouseEvents: true,
+          showPageCorners: true,
+          disableFlipByClick: false,
+          startPage: 0,
         });
+
+        // Event-Handler für Page-Flip-Events
+        pageFlipRef.current.on("flip", (e) => {
+          setCurrentPage(e.data as number);
+        });
+
+        pageFlipRef.current.on("changeOrientation", (e) => {
+          setOrientation(e.data as "portrait" | "landscape");
+        });
+
+        pageFlipRef.current.on("init", () => {
+          // Initialisierung abgeschlossen
+          if (pageFlipRef.current) {
+            setCurrentPage(pageFlipRef.current.getCurrentPageIndex());
+            setOrientation(pageFlipRef.current.getOrientation());
+          }
+        });
+
+        // Lade Seiten in PageFlip
+        pageFlipRef.current.loadFromImages(pages);
+
+        // Update Größe bei Resize
+        const handleResize = () => {
+          if (pageFlipRef.current) {
+            pageFlipRef.current.update();
+          }
+        };
+
+        globalThis.addEventListener("resize", handleResize);
+
+        return () => {
+          globalThis.removeEventListener("resize", handleResize);
+          if (pageFlipRef.current) {
+            pageFlipRef.current.destroy();
+            pageFlipRef.current = null;
+          }
+        };
       } catch (err) {
-        console.error("Error initializing Swiper:", err);
+        console.error("Error initializing StPageFlip:", err);
+        setError("StPageFlip konnte nicht initialisiert werden");
       }
     }
 
-    initSwiper();
-
-    // Cleanup
-    return () => {
-      if (swiperRef.current) {
-        swiperRef.current.destroy();
-        swiperRef.current = null;
-      }
-    };
+    initPageFlip();
   }, [pages]);
 
   // Fullscreen-Event-Listener
   useEffect(() => {
     const handleFullscreenChange = () => {
       setIsFullscreen(!!document.fullscreenElement);
+      // Update PageFlip nach Fullscreen-Änderung
+      if (pageFlipRef.current) {
+        setTimeout(() => {
+          pageFlipRef.current?.update();
+        }, 100);
+      }
     };
 
     document.addEventListener("fullscreenchange", handleFullscreenChange);
@@ -251,21 +368,42 @@ export default function Flipbook({ pdfUrl }: FlipbookProps) {
 
     try {
       if (!isFullscreen) {
-        if (fullscreenRef.current.requestFullscreen) {
-          await fullscreenRef.current.requestFullscreen();
-        } else if ((fullscreenRef.current as any).webkitRequestFullscreen) {
-          await (fullscreenRef.current as any).webkitRequestFullscreen();
-        } else if ((fullscreenRef.current as any).msRequestFullscreen) {
-          await (fullscreenRef.current as any).msRequestFullscreen();
+        const elem = fullscreenRef.current;
+        if (elem.requestFullscreen) {
+          await elem.requestFullscreen();
+        } else if (
+          "webkitRequestFullscreen" in elem &&
+          typeof (elem as { webkitRequestFullscreen?: () => Promise<void> })
+              .webkitRequestFullscreen === "function"
+        ) {
+          await (elem as { webkitRequestFullscreen: () => Promise<void> })
+            .webkitRequestFullscreen();
+        } else if (
+          "msRequestFullscreen" in elem &&
+          typeof (elem as { msRequestFullscreen?: () => Promise<void> })
+              .msRequestFullscreen === "function"
+        ) {
+          await (elem as { msRequestFullscreen: () => Promise<void> })
+            .msRequestFullscreen();
         }
         setIsFullscreen(true);
       } else {
         if (document.exitFullscreen) {
           await document.exitFullscreen();
-        } else if ((document as any).webkitExitFullscreen) {
-          await (document as any).webkitExitFullscreen();
-        } else if ((document as any).msExitFullscreen) {
-          await (document as any).msExitFullscreen();
+        } else if (
+          "webkitExitFullscreen" in document &&
+          typeof (document as { webkitExitFullscreen?: () => Promise<void> })
+              .webkitExitFullscreen === "function"
+        ) {
+          await (document as { webkitExitFullscreen: () => Promise<void> })
+            .webkitExitFullscreen();
+        } else if (
+          "msExitFullscreen" in document &&
+          typeof (document as { msExitFullscreen?: () => Promise<void> })
+              .msExitFullscreen === "function"
+        ) {
+          await (document as { msExitFullscreen: () => Promise<void> })
+            .msExitFullscreen();
         }
         setIsFullscreen(false);
       }
@@ -274,279 +412,139 @@ export default function Flipbook({ pdfUrl }: FlipbookProps) {
     }
   };
 
-  // Zoom-Funktionen
-  const zoomIn = () => {
-    if (swiperRef.current && zoomLevel < 3) {
-      const newZoom = Math.min(zoomLevel + 0.25, 3);
-      setZoomLevel(newZoom);
-      if (swiperRef.current.zoom) {
-        swiperRef.current.zoom.in();
-      }
+  // Navigations-Funktionen basierend auf StPageFlip-API
+  const goToPage = (pageIndex: number) => {
+    if (pageFlipRef.current) {
+      pageFlipRef.current.flip(pageIndex);
+      setCurrentPage(pageIndex);
     }
   };
 
-  const zoomOut = () => {
-    if (swiperRef.current && zoomLevel > 0.5) {
-      const newZoom = Math.max(zoomLevel - 0.25, 0.5);
-      setZoomLevel(newZoom);
-      if (swiperRef.current.zoom) {
-        swiperRef.current.zoom.out();
-      }
+  const nextPage = () => {
+    if (pageFlipRef.current && currentPage < pages.length - 1) {
+      pageFlipRef.current.flipNext();
+      setCurrentPage(currentPage + 1);
     }
   };
 
-  const resetZoom = () => {
-    if (swiperRef.current) {
-      setZoomLevel(1);
-      if (swiperRef.current.zoom) {
-        swiperRef.current.zoom.to(1);
-      }
+  const prevPage = () => {
+    if (pageFlipRef.current && currentPage > 0) {
+      pageFlipRef.current.flipPrev();
+      setCurrentPage(currentPage - 1);
     }
   };
 
   return (
-    <div class="w-full">
-      {/* Controls */}
-      <div class="flex items-center justify-between mb-4">
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={toggleFullscreen}
-            class="px-4 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 transition-colors"
-          >
-            {isFullscreen ? "Vollbild beenden" : "Vollbild"}
-          </button>
-        </div>
+    <div class="w-full space-y-12">
+      {/* Swiper Version (oben) */}
+      <FlipbookSwiper pdfUrl={pdfUrl} pages={pages} />
 
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={zoomOut}
-            disabled={zoomLevel <= 0.5}
-            class="px-3 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors"
-          >
-            −
-          </button>
-          <span class="text-sm text-gray-600 min-w-[60px] text-center">
-            {Math.round(zoomLevel * 100)}%
-          </span>
-          <button
-            type="button"
-            onClick={zoomIn}
-            disabled={zoomLevel >= 3}
-            class="px-3 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors"
-          >
-            +
-          </button>
-          <button
-            type="button"
-            onClick={resetZoom}
-            class="px-3 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700 transition-colors"
-          >
-            Reset
-          </button>
-        </div>
-      </div>
+      {/* StPageFlip Version (unten) */}
+      <div class="w-full">
+        <h2 class="text-2xl font-bold mb-4 text-center">StPageFlip Version</h2>
 
-      {/* Swiper Container */}
-      <div
-        ref={fullscreenRef}
-        class={`swiper-container-wrapper ${
-          isFullscreen ? "fullscreen-mode" : ""
-        }`}
-      >
-        <div
-          ref={swiperContainerRef}
-          class="swiper flipbook-swiper"
-          style={{
-            // A4-Verhältnis: 210:297 = 1:1.414 (Breite:Höhe)
-            // Berechne Größe, die sowohl in 90vw Breite als auch 70vh Höhe passt
-            // und dabei das A4-Verhältnis einhält
-            // Nimm das Minimum, damit es immer ins Viewport passt
-            width: "min(90vw, calc(70vh / 1.414), 1200px)",
-            height: "min(calc(90vw * 1.414), 70vh, calc(1200px * 1.414))",
-            aspectRatio: "210 / 297",
-            margin: "0 auto",
-          }}
-        >
-          <div class="swiper-wrapper">
-            {pages.map((page, index) => (
-              <div key={index} class="swiper-slide">
-                <div class="swiper-zoom-container">
-                  <div class="slide-content">
-                    <img
-                      src={page}
-                      alt={`Seite ${index + 1}`}
-                      style={{
-                        width: "100%",
-                        height: "100%",
-                        objectFit: "contain",
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-            ))}
+        {/* Controls */}
+        <div class="flex items-center justify-between mb-4">
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={prevPage}
+              disabled={currentPage === 0}
+              class="px-4 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors"
+            >
+              ← Zurück
+            </button>
+            <span class="text-sm text-gray-600 px-2">
+              Seite {currentPage + 1} von {pages.length} ({orientation})
+            </span>
+            <button
+              type="button"
+              onClick={nextPage}
+              disabled={currentPage >= pages.length - 1}
+              class="px-4 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors"
+            >
+              Weiter →
+            </button>
           </div>
 
-          {/* Navigation Buttons */}
-          <div class="swiper-button-prev"></div>
-          <div class="swiper-button-next"></div>
-
-          {/* Pagination */}
-          <div class="swiper-pagination"></div>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              class="px-4 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 transition-colors"
+            >
+              {isFullscreen ? "Vollbild beenden" : "Vollbild"}
+            </button>
+          </div>
         </div>
-      </div>
 
-      {/* Seiten-Thumbnails */}
-      <div class="mt-4 flex gap-2 overflow-x-auto pb-2 justify-center">
-        {pages.map((page, index) => (
-          <button
-            key={index}
-            type="button"
-            onClick={() => {
-              if (swiperRef.current) {
-                swiperRef.current.slideTo(index);
-              }
+        {/* PageFlip Container */}
+        <div
+          ref={fullscreenRef}
+          class={`pageflip-container-wrapper ${
+            isFullscreen ? "fullscreen-mode" : ""
+          }`}
+          style={{
+            display: "flex",
+            justifyContent: "center",
+            alignItems: "center",
+            padding: isFullscreen ? "20px" : "30px",
+            background: "#2C5F5F",
+            borderRadius: isFullscreen ? "0" : "12px",
+            boxShadow: "0 20px 60px rgba(0,0,0,0.4)",
+          }}
+        >
+          <div
+            ref={containerRef}
+            class="stf__parent"
+            style={{
+              width: "100%",
+              height: "100%",
+              minHeight: "400px",
             }}
-            class={`flex-shrink-0 w-20 h-28 border-2 rounded overflow-hidden transition-all ${
-              swiperRef.current?.activeIndex === index
-                ? "border-indigo-600 ring-2 ring-indigo-300"
-                : "border-gray-300 hover:border-gray-400"
-            }`}
-          >
-            <img
-              src={page}
-              alt={`Thumbnail Seite ${index + 1}`}
-              class="w-full h-full object-cover"
-            />
-          </button>
-        ))}
-      </div>
+          />
+        </div>
 
-      {/* Swiper Styles */}
-      <style>
-        {`
-        .swiper-container-wrapper {
-          background: #2C5F5F;
-          border-radius: 12px;
-          padding: 30px;
-          box-shadow: 0 20px 60px rgba(0,0,0,0.4);
-          transition: all 0.3s ease;
-        }
-        
-        .swiper-container-wrapper.fullscreen-mode {
-          border-radius: 0;
-          padding: 20px;
+        {/* Seiten-Thumbnails */}
+        <div class="mt-4 flex gap-2 overflow-x-auto pb-2 justify-center">
+          {pages.map((page, index) => (
+            <button
+              key={index}
+              type="button"
+              onClick={() => goToPage(index)}
+              class={`shrink-0 w-20 h-28 border-2 rounded overflow-hidden transition-all ${
+                currentPage === index
+                  ? "border-indigo-600 ring-2 ring-indigo-300"
+                  : "border-gray-300 hover:border-gray-400"
+              }`}
+            >
+              <img
+                src={page}
+                alt={`Thumbnail Seite ${index + 1}`}
+                class="w-full h-full object-cover"
+              />
+            </button>
+          ))}
+        </div>
+
+        {/* Styles */}
+        <style>
+          {`
+        .pageflip-container-wrapper.fullscreen-mode {
           width: 100vw;
           height: 100vh;
-          display: flex;
-          align-items: center;
-          justify-content: center;
+          position: fixed;
+          top: 0;
+          left: 0;
+          z-index: 9999;
         }
         
-        .fullscreen-mode .flipbook-swiper {
-          /* A4-Verhältnis auch im Vollbild beibehalten */
-          width: min(95vw, calc(90vh / 1.414)) !important;
-          height: min(calc(95vw * 1.414), 90vh) !important;
-          aspect-ratio: 210 / 297 !important;
-          max-width: none !important;
-          max-height: none !important;
+        .stf__parent {
+          box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
         }
-        
-        .flipbook-swiper {
-          border-radius: 8px;
-          overflow: hidden;
-        }
-        
-        .swiper-slide {
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          background: white;
-          border-radius: 4px;
-        }
-        
-        .slide-content {
-          width: 100%;
-          height: 100%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 20px;
-        }
-        
-        .swiper-button-prev,
-        .swiper-button-next {
-          color: black;
-          background: white;
-          width: 50px;
-          height: 50px;
-          border-radius: 50%;
-          transition: all 0.3s;
-          box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-        }
-        
-        .swiper-button-prev {
-          left: -70px;
-        }
-        
-        .swiper-button-next {
-          right: -70px;
-        }
-        
-        .swiper-button-prev:hover,
-        .swiper-button-next:hover {
-          background: #f5f5f5;
-          transform: scale(1.1);
-          box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-        }
-        
-        .swiper-button-prev::after,
-        .swiper-button-next::after {
-          font-size: 24px;
-          font-weight: bold;
-          color: black;
-        }
-        
-        @media (max-width: 1200px) {
-          .swiper-button-prev {
-            left: -50px;
-          }
-          
-          .swiper-button-next {
-            right: -50px;
-          }
-        }
-        
-        @media (max-width: 768px) {
-          .swiper-button-prev {
-            left: -30px;
-          }
-          
-          .swiper-button-next {
-            right: -30px;
-          }
-        }
-        
-        .swiper-pagination {
-          bottom: -25px !important;
-        }
-        
-        .swiper-pagination-bullet {
-          background: #B87333;
-          opacity: 0.6;
-          width: 12px;
-          height: 12px;
-          margin: 0 6px;
-        }
-        
-        .swiper-pagination-bullet-active {
-          opacity: 1;
-            background: #FFD700;
-          }
       `}
-      </style>
+        </style>
+      </div>
     </div>
   );
 }
